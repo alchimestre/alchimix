@@ -615,26 +615,37 @@ pub const Transport = struct {
 
     fn retune(self: *Transport) void {
         const now = self.nowNs();
-        const at = if (self.playingCount() > 1) self.nextBarAt(now) else 0;
+        const at = self.retuneAt(now);
         for (self.slots.items) |*slot| {
             if (!slot.playing) continue;
-            const keeps_seek = if (slot.pending) |handoff| handoff == .seek else false;
-            if (at != 0 and slot.pending == null and self.loopWrapsBefore(slot, at)) {
-                slot.retune_at = at;
-                continue;
-            }
-            if (!keeps_seek) {
-                slot.pending = .{ .retune = self.retunePose(slot, if (at == 0) now else at) };
-                slot.start_at_ns = at;
-                slot.rejoin = at != 0;
-                slot.retune_at = 0;
-            }
-            slot.restart = true;
-            slot.loop_armed = false;
+            self.retuneSlot(slot, now, at);
         }
         self.pushMix();
     }
 
+    /// A lone lane retunes at once; several hand over together on the next bar.
+    fn retuneAt(self: *Transport, now: i128) i128 {
+        return if (self.playingCount() > 1) self.nextBarAt(now) else 0;
+    }
+
+    /// Restarts a playing lane's decoder from its current pose on a fresh
+    /// start time. Reusing a start time that already passed leaves the mixer
+    /// skipping the lane for good while its playhead keeps moving.
+    fn retuneSlot(self: *Transport, slot: *Slot, now: i128, at: i128) void {
+        const keeps_seek = if (slot.pending) |handoff| handoff == .seek else false;
+        if (at != 0 and slot.pending == null and self.loopWrapsBefore(slot, at)) {
+            slot.retune_at = at;
+            return;
+        }
+        if (!keeps_seek) {
+            slot.pending = .{ .retune = self.retunePose(slot, if (at == 0) now else at) };
+            slot.start_at_ns = at;
+            slot.rejoin = at != 0;
+            slot.retune_at = 0;
+        }
+        slot.restart = true;
+        slot.loop_armed = false;
+    }
     /// Where a retuned lane resumes at `at`: inside its loop when one is set.
     fn retunePose(self: *Transport, slot: *Slot, at: i128) f32 {
         const pose = self.beatAt(slot, at);
@@ -825,7 +836,11 @@ pub const Transport = struct {
         slot.total_beats = info.total_beats;
         slot.offset = info.offset;
         slot.first_downbeat = info.first_downbeat;
-        if (rate_changed) self.pushMix();
+        if (rate_changed) {
+            const now = self.nowNs();
+            self.retuneSlot(slot, now, self.retuneAt(now));
+            self.pushMix();
+        }
     }
 
     fn slotAt(self: *Transport, index: usize) ?*Slot {
@@ -2249,6 +2264,43 @@ test "a lane re-resolved at a new grid takes the new rate at once" {
     // The mixer was restarted at the new rate, not merely told about it.
     const entry = fake.findByTrack(1) orelse return error.NoLane;
     try expectApprox(120.0 / 128.0, entry.tempo);
+}
+
+test "a joined lane re-resolved at a new grid restarts on a coming bar from its pose" {
+    var fake = FakeOutput{};
+    var clock = TestClock{};
+    var t = setup(&fake, &clock);
+    defer t.deinit();
+
+    t.beginSync();
+    t.resolve(0, laneInfoAt(1, 120));
+    t.resolve(1, laneInfoAt(2, 120));
+    t.endSync();
+    t.start(0, .now);
+    fake.markStarted(1, 0);
+    clock.now = 1_000_000_000;
+    t.sync();
+
+    t.start(1, .next_bar);
+    const bar = (fake.playingLane(2) orelse return error.NoLane).start_at_ns;
+    clock.now = bar;
+    fake.markStarted(2, bar);
+    t.sync();
+    const mid_bar_ns = 2_500_000_000;
+    clock.now = bar + mid_bar_ns;
+    t.sync();
+
+    t.resolve(1, laneInfoAt(2, 128));
+    const retuned = fake.playingLane(2) orelse return error.NoLane;
+    // Beat 5 of the lane at 120 BPM: the next bar is beat 8, two bars after the join.
+    const next_bar_ns = 4_000_000_000;
+    const tolerance_ns = 1_000_000;
+    const next_bar_s = 4.0;
+    const tolerance_s = 0.001;
+    try testing.expect(@abs(retuned.start_at_ns - (bar + next_bar_ns)) < tolerance_ns);
+    try testing.expectApproxEqAbs(next_bar_s, retuned.start_s, tolerance_s);
+    try testing.expect(retuned.rejoin);
+    try expectApprox(120.0 / 128.0, retuned.tempo);
 }
 
 test "a loop wraps on its bar with the decoder pre-rolled" {
