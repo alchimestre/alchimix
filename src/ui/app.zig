@@ -1643,9 +1643,14 @@ pub const App = struct {
                 self.last_point = p;
                 // A loop press picks its bar from the pointer, not last frame's.
                 self.pointer = p;
-                // Shift on the waveform grabs a loop edge instead of the jog.
-                if (mouse.mod.shift() and target == .lane and self.grabLoopEdge(target.lane)) {
-                    self.apply(self.drag.press(target, p, true));
+                // Shift on the waveform grabs a loop edge, or else drops a loop on the bar.
+                if (mouse.mod.shift() and target == .lane) {
+                    if (self.grabLoopEdge(target.lane)) {
+                        self.apply(self.drag.press(target, p, true));
+                    } else {
+                        self.drag = .{};
+                        self.insertLoop(target.lane);
+                    }
                     return;
                 }
                 self.apply(self.drag.press(target, p, mouse.mod.shift()));
@@ -2159,8 +2164,9 @@ pub const App = struct {
         self.hit_map.append(rectFrom(rect), .{ .lane_play = index });
     }
 
+    /// A cued lane is off the master, so its mute lights whether or not it was pressed.
     fn laneMuteButton(self: *App, index: usize) void {
-        self.laneToggleButton(index, "M", self.transport.muted(index), .{ .lane_mute = index }, 0);
+        self.laneToggleButton(index, "M", self.transport.offMaster(index), .{ .lane_mute = index }, 0);
     }
 
     fn laneCueButton(self: *App, index: usize) void {
@@ -2461,10 +2467,12 @@ pub const App = struct {
         dvui.refresh(null, @src(), null);
     }
 
+    const beats_per_bar: f32 = 4;
+
     /// The bar under the pointer on a lane's overview, as a whole bar.
     fn barAt(self: *const App, slot: usize, total_beats: f32) ?f32 {
         const beat = self.hit_map.navBeatAt(slot, self.pointer.x, total_beats) orelse return null;
-        return @floor(beat / 4);
+        return @floor(beat / beats_per_bar);
     }
 
     fn beginLoop(self: *App, slot: usize) void {
@@ -2472,19 +2480,29 @@ pub const App = struct {
         self.loop_gesture = null;
         const total: f32 = @floatFromInt(totalBeats(&self.grid.items[slot]));
         const bar = self.barAt(slot, total) orelse return;
+        if (self.toggleLoop(slot, bar)) self.loop_gesture = .{ .slot = slot, .anchor_bar = bar };
+    }
 
-        // A shift press on a live loop clears it; anywhere else starts a
-        // four-bar loop from the bar under the pointer.
-        if (self.transport.loopOf(slot)) |loop| {
-            if (bar * 4 >= loop.begin and bar * 4 < loop.end) {
-                self.transport.clearLoop(slot);
-                dvui.refresh(null, @src(), null);
-                return;
-            }
-        }
-        self.transport.setLoop(slot, bar * 4, (bar + 4) * 4);
-        self.loop_gesture = .{ .slot = slot, .anchor_bar = bar };
-        dvui.refresh(null, @src(), null);
+    /// A shift press on the waveform: the same toggle as the overview, on the
+    /// bar under the pointer in the lane's window.
+    fn insertLoop(self: *App, slot: usize) void {
+        if (slot >= self.grid.items.len) return;
+        const rect = self.hit_map.laneRect(slot) orelse return;
+        const total: f32 = @floatFromInt(totalBeats(&self.grid.items[slot]));
+        const bar = waveformBar(self.pointer.x, rect.x, rect.w, self.laneStart(slot), self.visibleBeats(), total) orelse return;
+        _ = self.toggleLoop(slot, bar);
+    }
+
+    /// A press on a live loop clears it; anywhere else starts a one-bar loop
+    /// on that bar. True when a loop was set.
+    fn toggleLoop(self: *App, slot: usize, bar: f32) bool {
+        defer dvui.refresh(null, @src(), null);
+        const next = toggledLoop(self.transport.loopOf(slot), bar) orelse {
+            self.transport.clearLoop(slot);
+            return false;
+        };
+        self.transport.setLoop(slot, next.begin, next.end);
+        return true;
     }
 
     /// A resize cursor over an edge that a shift press would grab, so the
@@ -3721,6 +3739,23 @@ fn loopEdgeAt(x: f32, rect_x: f32, rect_w: f32, view: f32, visible: f32, begin: 
     return if (to_begin <= to_end) LoopEdge.begin else LoopEdge.end;
 }
 
+/// The bar under `x` in the waveform's window, or null off the track.
+fn waveformBar(x: f32, rect_x: f32, rect_w: f32, view: f32, visible: f32, total_beats: f32) ?f32 {
+    if (rect_w <= 0) return null;
+    const beat = view + (x - rect_x) / rect_w * visible;
+    if (beat < 0 or beat >= total_beats) return null;
+    return @floor(beat / App.beats_per_bar);
+}
+
+/// The loop a shift press on `bar` leaves: none on a live loop, else one bar.
+fn toggledLoop(live: ?pl.transport.Transport.Loop, bar: f32) ?pl.transport.Transport.Loop {
+    const begin = bar * App.beats_per_bar;
+    if (live) |loop| {
+        if (begin >= loop.begin and begin < loop.end) return null;
+    }
+    return .{ .begin = begin, .end = begin + App.beats_per_bar };
+}
+
 /// Whether a point sits inside a loop band drawn for a window of the track.
 fn bandCovers(x: f32, y: f32, rect: hit.Rect, view: f32, visible: f32, loop: pl.transport.Transport.Loop) bool {
     if (rect.w <= 0 or visible <= 0) return false;
@@ -4143,6 +4178,21 @@ test "the wash grain stays in range and moves with the counter" {
     try std.testing.expect(low < 0.1);
     try std.testing.expect(high > 0.9);
     try std.testing.expect(grain(7) != grain(8));
+}
+
+test "a waveform press lands on its bar and only on the track" {
+    // A 100px window over beats -4..28 of a 64-beat track.
+    try std.testing.expectEqual(@as(?f32, 2), waveformBar(40, 0, 100, -4, 32, 64));
+    try std.testing.expectEqual(@as(?f32, 0), waveformBar(12.5, 0, 100, -4, 32, 64));
+    try std.testing.expectEqual(@as(?f32, null), waveformBar(5, 0, 100, -4, 32, 64));
+    try std.testing.expectEqual(@as(?f32, null), waveformBar(50, 0, 100, 60, 32, 64));
+}
+
+test "a shift press loops one bar, and drops a loop it lands on" {
+    const Loop = pl.transport.Transport.Loop;
+    try std.testing.expectEqual(@as(?Loop, .{ .begin = 8, .end = 12 }), toggledLoop(null, 2));
+    try std.testing.expectEqual(@as(?Loop, null), toggledLoop(.{ .begin = 8, .end = 24 }, 5));
+    try std.testing.expectEqual(@as(?Loop, .{ .begin = 24, .end = 28 }), toggledLoop(.{ .begin = 8, .end = 24 }, 6));
 }
 
 test "the lane wander stays inside the slider's range" {

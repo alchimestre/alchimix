@@ -571,13 +571,12 @@ pub const Transport = struct {
         return slot.muted;
     }
 
-    /// Cues one lane, muting it on the master and uncueing any other lane.
-    /// Uncueing leaves the mute alone, so nothing jumps onto the master.
+    /// Cues one lane, uncueing any other. A cued lane is off the master on
+    /// its own; uncueing brings it back unless it was muted independently.
     pub fn setCue(self: *Transport, index: usize, on: bool) void {
         const target = self.slotAt(index) orelse return;
         if (on) {
             for (self.slots.items) |*slot| slot.cued = false;
-            target.muted = true;
         }
         target.cued = on;
         self.pushMix();
@@ -586,6 +585,16 @@ pub const Transport = struct {
     pub fn cued(self: *Transport, index: usize) bool {
         const slot = self.slotAt(index) orelse return false;
         return slot.cued;
+    }
+
+    /// Kept off the master: muted, or cued to the headphones.
+    pub fn offMaster(self: *Transport, index: usize) bool {
+        const slot = self.slotAt(index) orelse return false;
+        return isOffMaster(slot);
+    }
+
+    fn isOffMaster(slot: *const Slot) bool {
+        return slot.muted or slot.cued;
     }
 
     /// Applies the lane's trim without restarting its decoder.
@@ -1059,7 +1068,7 @@ pub const Transport = struct {
             .start_s = secondsAt(slot, if (slot.pending) |handoff| handoff.beat() else if (slot.loop_armed) slot.loop_begin else slot.beat),
             .tempo = (if (slot.retune_at != 0) self.clock_bpm else self.bpm) / slot.grid_bpm,
             .eq = slot.eq,
-            .muted = slot.muted,
+            .muted = isOffMaster(slot),
             .cued = slot.cued,
             .trim_db = slot.trim_db,
             .keylock = self.keylock,
@@ -1414,7 +1423,7 @@ test "mute reaches the mixer lane and the beat keeps advancing" {
     try testing.expect(!unmuted.muted);
 }
 
-test "cueing a lane mutes it and uncues the other lane" {
+test "cueing a lane mutes it on the master until uncued, unless muted on its own" {
     var fake = FakeOutput{};
     var clock = TestClock{};
     var t = setup(&fake, &clock);
@@ -1429,16 +1438,18 @@ test "cueing a lane mutes it and uncues the other lane" {
     t.setCue(0, true);
     const first = fake.playingLane(1) orelse return error.NoLane;
     try testing.expect(first.cued and first.muted);
+    try testing.expect(!t.muted(0));
 
+    t.setMute(1, true);
     t.setCue(1, true);
     const previous = fake.playingLane(1) orelse return error.NoLane;
     const second = fake.playingLane(2) orelse return error.NoLane;
-    try testing.expect(!previous.cued and previous.muted);
+    try testing.expect(!previous.cued and !previous.muted);
     try testing.expect(second.cued and second.muted);
 
     t.setCue(1, false);
-    try testing.expect(!t.cued(1));
-    try testing.expect(t.muted(1));
+    const uncued = fake.playingLane(2) orelse return error.NoLane;
+    try testing.expect(!uncued.cued and uncued.muted);
 }
 
 test "a global pause holds every lane on the beat it reached" {

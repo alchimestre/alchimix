@@ -74,11 +74,12 @@ Moving or inserting blocks keeps each playing lane's position. Removing a block 
 | footer `stop` | stops every lane |
 | drag the waveform | jogs; release lands on the nearest beat |
 | drag the overview | seeks by bars |
-| shift-press the overview | loops four bars from the bar under the pointer |
+| shift-press the overview or the waveform | loops one bar from the bar under the pointer; on a live loop, drops it |
 | shift-drag the overview | loops the bars it covers |
 | shift-drag a loop edge | moves that edge a beat at a time |
 | shift-right-click a loop | drops it |
 | `M` under a lane's play button | mutes it; the clock keeps running |
+| `C` under a lane's play button | sends it to the cue output and lights `M`: off the master until uncued, unless `M` was pressed |
 | EQ nodes on the lane spectrum | low shelf, bell, high shelf; HPF/BPF/LPF presets |
 | trim slider | lane gain, doubles as a level meter |
 
