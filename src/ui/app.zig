@@ -243,6 +243,14 @@ pub const App = struct {
     library: pl.library.Library,
     player: pl.player.Player,
     mixer: *pl.mixer.Mixer,
+    /// Playback devices, in dropdown order after the leading entry.
+    output_ids: []pl.device.DeviceId = &.{},
+    /// "System default" then every device name.
+    master_entries: [][]const u8 = &.{},
+    /// "Off" then every device name.
+    cue_entries: [][]const u8 = &.{},
+    master_choice: usize = 0,
+    cue_choice: usize = 0,
     transport: pl.transport.Transport,
     crate: pl.crate.Crate,
 
@@ -435,11 +443,41 @@ pub const App = struct {
             .undo_history = .{ .allocator = allocator },
         };
         app.playlist_column.rows = library.playlists() catch &.{};
+        app.listOutputs();
         return app;
+    }
+
+    // shortcut: devices are listed once at launch, so one plugged in later needs a restart; poll SDL's device events if that bites.
+    fn listOutputs(self: *App) void {
+        const found = pl.device.outputs(self.allocator);
+        defer self.allocator.free(found);
+        const ids = self.allocator.alloc(pl.device.DeviceId, found.len) catch return;
+        const master = self.allocator.alloc([]const u8, found.len + 1) catch return self.allocator.free(ids);
+        const cue = self.allocator.alloc([]const u8, found.len + 1) catch {
+            self.allocator.free(ids);
+            self.allocator.free(master);
+            return;
+        };
+        master[0] = "System default";
+        cue[0] = "Off";
+        for (found, 0..) |output, index| {
+            ids[index] = output.id;
+            master[index + 1] = output.name;
+            cue[index + 1] = output.name;
+        }
+        self.output_ids = ids;
+        self.master_entries = master;
+        self.cue_entries = cue;
     }
 
     pub fn deinit(self: *App) void {
         self.transport.deinit();
+        if (self.master_entries.len > 0) {
+            for (self.master_entries[1..]) |name| self.allocator.free(name);
+            self.allocator.free(self.master_entries);
+            self.allocator.free(self.cue_entries);
+            self.allocator.free(self.output_ids);
+        }
         self.mixer.deinit();
         self.allocator.destroy(self.mixer);
         for (self.grid.items) |*lane| {
@@ -1352,6 +1390,7 @@ pub const App = struct {
         const frame_width: f32 = @max(1, dvui.currentWindow().rect_pixels.w);
         mushroom.placePlant((canvas_rect.x + canvas_rect.w * 0.88) / frame_width);
         self.canvas = rectFrom(canvas.data().borderRectScale().r);
+        self.frameOutputs();
 
         self.lane_count = 0;
         self.lane_right = 0;
@@ -1542,6 +1581,8 @@ pub const App = struct {
 
     fn handleMouse(self: *App, event: *dvui.Event) void {
         const mouse = event.evt.mouse;
+        // A press on an open dropdown menu belongs to the menu, not the lane under it.
+        if (mouse.floating_win != dvui.currentWindow().data().id) return;
         const p = self.pointed(pointFrom(mouse.p));
 
         switch (mouse.action) {
@@ -1765,6 +1806,11 @@ pub const App = struct {
             .toggle_lane_mute => |index| {
                 if (index >= self.grid.items.len) return;
                 self.transport.setMute(index, !self.transport.muted(index));
+                dvui.refresh(null, @src(), null);
+            },
+            .toggle_lane_cue => |index| {
+                if (index >= self.grid.items.len) return;
+                self.transport.setCue(index, !self.transport.cued(index));
                 dvui.refresh(null, @src(), null);
             },
             .select_block => |index| self.pending_select = index,
@@ -2114,25 +2160,76 @@ pub const App = struct {
     }
 
     fn laneMuteButton(self: *App, index: usize) void {
+        self.laneToggleButton(index, "M", self.transport.muted(index), .{ .lane_mute = index }, 0);
+    }
+
+    fn laneCueButton(self: *App, index: usize) void {
+        self.laneToggleButton(index, "C", self.transport.cued(index), .{ .lane_cue = index }, 1);
+    }
+
+    /// `row` keeps each button's widget ids apart within a lane.
+    fn laneToggleButton(self: *App, index: usize, text: []const u8, on: bool, target: hit.Target, row: usize) void {
         var chip = dvui.box(@src(), .{ .dir = .horizontal }, .{
             .min_size_content = .{ .w = 26, .h = 18 },
             .margin = .{ .x = 4 },
             .background = true,
             .color_fill = .{ .color = Palette.background },
-            .id_extra = 7500 + index,
+            .id_extra = 7500 + index * 2 + row,
         });
         defer chip.deinit();
 
-        const muted = self.transport.muted(index);
-        labelStyled(@src(), "M", .{
-            .color_text = .{ .color = if (muted) Palette.green else Palette.secondary },
+        labelStyled(@src(), text, .{
+            .color_text = .{ .color = if (on) Palette.green else Palette.secondary },
             .font = metaFont(),
             .gravity_x = 0.5,
             .gravity_y = 0.5,
-            .id_extra = 7600 + index,
+            .id_extra = 7600 + index * 2 + row,
         });
 
-        self.hit_map.append(rectFrom(chip.data().contentRectScale().r), .{ .lane_mute = index });
+        self.hit_map.append(rectFrom(chip.data().contentRectScale().r), target);
+    }
+
+    /// Master and cue device pickers, side by side above the crate.
+    fn frameOutputs(self: *App) void {
+        var row = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .expand = .horizontal,
+            .margin = .{ .h = 8 },
+        });
+        defer row.deinit();
+        const previous_master = self.master_choice;
+        if (outputPicker("master out", self.master_entries, &self.master_choice, 0)) {
+            const id = if (self.master_choice == 0) pl.device.default_playback else self.output_ids[self.master_choice - 1];
+            self.mixer.setOutput(id) catch {
+                self.master_choice = previous_master;
+            };
+        }
+        const previous_cue = self.cue_choice;
+        if (outputPicker("cue out", self.cue_entries, &self.cue_choice, 1)) {
+            const id: ?pl.device.DeviceId = if (self.cue_choice == 0) null else self.output_ids[self.cue_choice - 1];
+            self.mixer.setCueOutput(id) catch {
+                self.cue_choice = previous_cue;
+            };
+        }
+    }
+
+    fn outputPicker(text: []const u8, entries: []const []const u8, choice: *usize, column: usize) bool {
+        if (entries.len == 0) return false;
+        var group = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .expand = .horizontal,
+            .id_extra = column,
+        });
+        defer group.deinit();
+        labelStyled(@src(), text, .{
+            .gravity_y = 0.5,
+            .color_text = .{ .color = Palette.muted },
+            .font = metaFont(),
+            .margin = .{ .x = 4, .w = 8 },
+        });
+        return dvui.dropdown(@src(), entries, .{ .choice = choice }, .{}, .{
+            .expand = .horizontal,
+            .font = metaFont(),
+            .margin = .{ .w = 16 },
+        });
     }
 
     /// The crate autoplay switch, between play and clear.
@@ -2566,6 +2663,7 @@ pub const App = struct {
                 defer buttons.deinit();
                 self.lanePlayButton(index);
                 self.laneMuteButton(index);
+                self.laneCueButton(index);
             }
 
             {
