@@ -64,6 +64,8 @@ pub const Lane = struct {
     eq: EqParams = .{},
     /// Keeps the lane playing and its clock running, but adds no samples.
     muted: bool = false,
+    /// Also sent, pre-mute, to the cue output.
+    cued: bool = false,
     /// Per-lane gain after the EQ, in dB.
     trim_db: f32 = 0,
     /// Keep the pitch while the tempo changes; otherwise pitch follows speed.
@@ -308,6 +310,7 @@ const Slot = struct {
     tempo: f32 = 1,
     keylock: bool = true,
     muted: bool = false,
+    cued: bool = false,
     eq: EqParams = .{},
     /// Bands changed; recompute the shared coefficients before the next block.
     eq_dirty: bool = false,
@@ -346,6 +349,8 @@ pub const Mixer = struct {
     io: std.Io,
     mutex: std.Io.Mutex = .init,
     device: device_mod.Device = .{},
+    /// The headphone output; unrouted until a cue device is chosen.
+    cue: device_mod.Device = .{},
     slots: [max_lanes]Slot = undefined,
     /// A lane's next decoder pass, staged beside the active pass until it has
     /// enough samples and its scheduled boundary is still in this audio block.
@@ -357,6 +362,7 @@ pub const Mixer = struct {
     /// Frames actually written to the device, the transport's clock.
     clock_frames: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     out: []f32 = &.{},
+    cue_out: []f32 = &.{},
     /// A fresh start holds the mix until every lane in the batch has its
     /// prefill, so lanes cannot begin tens of milliseconds apart.
     gate: bool = false,
@@ -366,6 +372,7 @@ pub const Mixer = struct {
             .allocator = allocator,
             .io = io,
             .out = allocator.alloc(f32, tick_frames * channels) catch &.{},
+            .cue_out = allocator.alloc(f32, tick_frames * channels) catch &.{},
         };
         for (&self.slots) |*slot| slot.* = .{};
         for (&self.slots) |*slot| {
@@ -387,6 +394,7 @@ pub const Mixer = struct {
         if (self.thread) |thread| thread.join();
         self.thread = null;
         self.device.close();
+        self.cue.close();
     }
 
     pub fn deinit(self: *Mixer) void {
@@ -399,6 +407,7 @@ pub const Mixer = struct {
             if (slot.ring.len > 0) self.allocator.free(slot.ring);
         }
         if (self.out.len > 0) self.allocator.free(self.out);
+        if (self.cue_out.len > 0) self.allocator.free(self.cue_out);
         self.* = undefined;
     }
 
@@ -408,11 +417,24 @@ pub const Mixer = struct {
     pub fn play(self: *Mixer, lanes: []const Lane) void {
         if (self.closed) return;
         self.ensureThread();
-        self.device.open() catch return;
+        if (!self.device.routed()) self.device.route(device_mod.default_playback) catch return;
 
         self.mutex.lockUncancelable(self.io);
         self.applyBatch(lanes);
         self.mutex.unlock(self.io);
+    }
+
+    /// Moves the master mix onto another playback device.
+    pub fn setOutput(self: *Mixer, physical: device_mod.DeviceId) !void {
+        if (self.closed) return;
+        try self.device.route(physical);
+    }
+
+    /// Sends the cued lane to `physical`, or nowhere when null.
+    pub fn setCueOutput(self: *Mixer, physical: ?device_mod.DeviceId) !void {
+        if (self.closed) return;
+        const id = physical orelse return self.cue.unroute();
+        try self.cue.route(id);
     }
 
     fn applyBatch(self: *Mixer, lanes: []const Lane) void {
@@ -555,6 +577,7 @@ pub const Mixer = struct {
         slot.eq = lane.eq;
         slot.eq_dirty = true;
         slot.muted = lane.muted;
+        slot.cued = lane.cued;
         slot.trim_db = lane.trim_db;
     }
 
@@ -764,6 +787,7 @@ pub const Mixer = struct {
         slot.eq = lane.eq;
         slot.eq_dirty = true;
         slot.muted = lane.muted;
+        slot.cued = lane.cued;
         slot.trim_db = lane.trim_db;
         slot.level = 0;
         slot.head = 0;
@@ -875,6 +899,7 @@ pub const Mixer = struct {
     /// Mixes `frames` frames of every audible lane into `out`.
     fn mixFrames(self: *Mixer, frames: usize, now: i128) void {
         @memset(self.out[0 .. frames * channels], 0);
+        @memset(self.cue_out[0 .. frames * channels], 0);
         if (frames == 0) return;
 
         const block_ns: i128 = @intFromFloat(@as(f64, @floatFromInt(frames)) * 1_000_000_000 / sample_rate);
@@ -915,8 +940,9 @@ pub const Mixer = struct {
             range_start = offset;
         }
 
-        for (self.out[0 .. frames * channels]) |*sample| {
+        for (self.out[0 .. frames * channels], self.cue_out[0 .. frames * channels]) |*sample, *cue_sample| {
             sample.* = std.math.clamp(sample.*, -0.98, 0.98);
+            cue_sample.* = std.math.clamp(cue_sample.*, -0.98, 0.98);
         }
     }
 
@@ -953,7 +979,7 @@ pub const Mixer = struct {
             slot.ready = true;
         }
         if (!slot.started and !self.joinReady(slot, now, frames, block_end)) return;
-        if (slot.muted) @memset(&slot.spectrum, 0);
+        if (slot.muted and !slot.cued) @memset(&slot.spectrum, 0);
         if (decay_level) slot.level *= level_decay;
         if (slot.head == slot.tail) return;
 
@@ -983,7 +1009,7 @@ pub const Mixer = struct {
         var peak: f32 = 0;
         var frame = first_frame;
         while (frame < range_end and slot.tail != slot.head) : (frame += 1) {
-            if (slot.muted) {
+            if (slot.muted and !slot.cued) {
                 slot.tail = (slot.tail + 1) % ring_frames;
                 continue;
             }
@@ -993,7 +1019,8 @@ pub const Mixer = struct {
                 const shaped = if (flat) dry else processBands(&slot.biquads[channel], dry);
                 const sample = shaped * gain;
                 peak = @max(peak, @abs(sample));
-                self.out[frame * channels + channel] += sample;
+                if (!slot.muted) self.out[frame * channels + channel] += sample;
+                if (slot.cued) self.cue_out[frame * channels + channel] += sample;
                 mono += sample;
             }
             pushSpectrum(slot, mono / channels);
@@ -1100,8 +1127,20 @@ pub const Mixer = struct {
 
             if (self.out.len < frames * channels) continue;
             self.device.write(self.out[0 .. frames * channels]);
+            self.writeCue(frames, queued, target_bytes);
             _ = self.clock_frames.fetchAdd(frames, .monotonic);
         }
+    }
+
+    /// The cue device runs on its own clock: it starts as far behind as the
+    /// master runway and drops blocks rather than let its queue grow.
+    fn writeCue(self: *Mixer, frames: usize, master_queued: usize, target_bytes: usize) void {
+        if (!self.cue.routed()) return;
+        const cue_queued = self.cue.queued();
+        // shortcut: no resampling between clocks, so a slower cue device drops blocks; add drift correction if it clicks.
+        if (cue_queued > 2 * target_bytes) return;
+        if (cue_queued == 0) self.cue.writeSilence(master_queued);
+        self.cue.write(self.cue_out[0 .. frames * channels]);
     }
 };
 
@@ -1579,6 +1618,23 @@ test "stop cancels active and staged decoders without leaving audible samples" {
     for (&mixer.slots) |*slot| try testing.expect(!slot.active);
     for (&mixer.incoming) |*slot| try testing.expect(!slot.active);
     for (mixer.out[0..channels]) |sample| try testing.expectEqual(@as(f32, 0), sample);
+}
+
+test "a cued lane reaches the cue bus while its mute keeps it off the master" {
+    var mixer = Mixer.init(testing.allocator, std.testing.io);
+    defer mixer.deinit();
+
+    const cued_ring = mixer.slots[0].ring;
+    mixer.slots[0] = .{ .active = true, .uid = 1, .head = 1, .ring = cued_ring, .muted = true, .cued = true };
+    cued_ring[0] = 0.25;
+    const master_ring = mixer.slots[1].ring;
+    mixer.slots[1] = .{ .active = true, .uid = 2, .head = 1, .ring = master_ring };
+    master_ring[0] = 0.5;
+
+    mixer.mixFrames(1, 0);
+
+    try testing.expectEqual(@as(f32, 0.5), mixer.out[0]);
+    try testing.expectEqual(@as(f32, 0.25), mixer.cue_out[0]);
 }
 
 test "all bands at unity are flat" {

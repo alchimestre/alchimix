@@ -7,6 +7,7 @@ pub const crate = @import("domain/crate.zig");
 pub const suggest = @import("domain/suggest.zig");
 pub const analysis = @import("domain/analysis.zig");
 pub const mixer = @import("audio/mixer.zig");
+pub const device = @import("audio/device.zig");
 pub const transport = @import("audio/transport.zig");
 
 pub const library = @import("ports/library.zig");

@@ -92,6 +92,8 @@ const Slot = struct {
     eq_preset: mixer.EqPreset = .none,
     /// Plays on silently: the lane keeps its clock and position.
     muted: bool = false,
+    /// Sent to the cue output. At most one lane is cued.
+    cued: bool = false,
     /// Post-EQ lane gain, in dB.
     trim_db: f32 = 0,
     /// True when this start rejoins other lanes mid-song, so a missed bar must
@@ -569,6 +571,23 @@ pub const Transport = struct {
         return slot.muted;
     }
 
+    /// Cues one lane, muting it on the master and uncueing any other lane.
+    /// Uncueing leaves the mute alone, so nothing jumps onto the master.
+    pub fn setCue(self: *Transport, index: usize, on: bool) void {
+        const target = self.slotAt(index) orelse return;
+        if (on) {
+            for (self.slots.items) |*slot| slot.cued = false;
+            target.muted = true;
+        }
+        target.cued = on;
+        self.pushMix();
+    }
+
+    pub fn cued(self: *Transport, index: usize) bool {
+        const slot = self.slotAt(index) orelse return false;
+        return slot.cued;
+    }
+
     /// Applies the lane's trim without restarting its decoder.
     pub fn setTrim(self: *Transport, index: usize, db: f32) void {
         const slot = self.slotAt(index) orelse return;
@@ -1041,6 +1060,7 @@ pub const Transport = struct {
             .tempo = (if (slot.retune_at != 0) self.clock_bpm else self.bpm) / slot.grid_bpm,
             .eq = slot.eq,
             .muted = slot.muted,
+            .cued = slot.cued,
             .trim_db = slot.trim_db,
             .keylock = self.keylock,
             .start_at_ns = slot.start_at_ns,
@@ -1065,6 +1085,7 @@ pub const Transport = struct {
             key = mixHash(key, @as(u32, @bitCast(lane.tempo)));
             key = hashEq(key, lane.eq);
             key = mixHash(key, @intFromBool(lane.muted));
+            key = mixHash(key, @intFromBool(lane.cued));
             key = mixHash(key, @as(u32, @bitCast(lane.trim_db)));
             key = mixHash(key, @intFromBool(lane.keylock));
             key = mixHash(key, @intFromBool(lane.restart));
@@ -1391,6 +1412,33 @@ test "mute reaches the mixer lane and the beat keeps advancing" {
     t.setMute(0, false);
     const unmuted = fake.playingLane(1) orelse return error.NoLane;
     try testing.expect(!unmuted.muted);
+}
+
+test "cueing a lane mutes it and uncues the other lane" {
+    var fake = FakeOutput{};
+    var clock = TestClock{};
+    var t = setup(&fake, &clock);
+    defer t.deinit();
+
+    t.beginSync();
+    t.resolve(0, laneInfo(1));
+    t.resolve(1, laneInfo(2));
+    t.endSync();
+    t.startAll();
+
+    t.setCue(0, true);
+    const first = fake.playingLane(1) orelse return error.NoLane;
+    try testing.expect(first.cued and first.muted);
+
+    t.setCue(1, true);
+    const previous = fake.playingLane(1) orelse return error.NoLane;
+    const second = fake.playingLane(2) orelse return error.NoLane;
+    try testing.expect(!previous.cued and previous.muted);
+    try testing.expect(second.cued and second.muted);
+
+    t.setCue(1, false);
+    try testing.expect(!t.cued(1));
+    try testing.expect(t.muted(1));
 }
 
 test "a global pause holds every lane on the beat it reached" {
