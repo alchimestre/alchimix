@@ -621,6 +621,25 @@ pub const Panel = struct {
             var gap = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal });
             gap.deinit();
 
+            {
+                var new_chip = dvui.box(@src(), .{ .dir = .horizontal }, .{
+                    .min_size_content = .{ .w = 40, .h = 20 },
+                    .margin = .{ .y = 2, .w = 4 },
+                    .background = true,
+                    .color_fill = .{ .color = Palette.field },
+                    .id_extra = 7260,
+                });
+                defer new_chip.deinit();
+                labelStyled(@src(), "New", .{
+                    .gravity_x = 0.5,
+                    .gravity_y = 0.5,
+                    .color_text = .{ .color = Palette.muted },
+                    .font = metaFont(),
+                    .id_extra = 7261,
+                });
+                app.hit_map.append(rectFrom(new_chip.data().contentRectScale().r), .new_playlist);
+            }
+
             const armed = self.delete_playlist != null;
             const shown = self.saveFlash();
             var chip = dvui.box(@src(), .{ .dir = .horizontal }, .{

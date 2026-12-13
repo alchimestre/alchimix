@@ -780,6 +780,12 @@ pub const Transport = struct {
         return slot.playing;
     }
 
+    /// True for a lane the global pause stopped and its resume will restart.
+    pub fn isHeld(self: *Transport, index: usize) bool {
+        const slot = self.slotAt(index) orelse return false;
+        return slot.held;
+    }
+
     pub fn anyPlaying(self: *const Transport) bool {
         for (self.slots.items) |*slot| {
             if (slot.playing) return true;

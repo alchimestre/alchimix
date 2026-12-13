@@ -70,8 +70,8 @@ Moving or inserting blocks keeps each playing lane's position. Removing a block 
 
 | Control | Does |
 |---|---|
-| `space` / footer `play` | starts the last four tracks that played, together |
-| footer `stop` | stops every lane |
+| `space` / footer `play` | restarts the lanes the last stop ended, together; with no stop yet, the last eight tracks that started |
+| `space` / footer `stop` | stops every lane |
 | drag the waveform | jogs; release lands on the nearest beat |
 | drag the overview | seeks by bars |
 | shift-press the overview or the waveform | loops one bar from the bar under the pointer; on a live loop, drops it |
@@ -96,6 +96,7 @@ The right column lists rekordbox playlists and folders.
 | Action | Result |
 |---|---|
 | Click a playlist | loads its tracks into the crate in order |
+| `new` | empties the crate and forgets its playlist, so the next `save` creates one; `U` undoes it |
 | `save` | writes the crate into that playlist, or a new one named after the seed |
 | shift-press `save` | type the name; a name already in the library is refused |
 | shift-click a row | renames it |

@@ -160,9 +160,10 @@ pub fn rememberedLanes(remembered: []const u64, lanes: []const u64, out: *[Playe
     return count;
 }
 
-/// The last few tracks that started, oldest first. Global play replays them.
+/// The last tracks that started, oldest first; a global stop replaces them with
+/// the lanes it ended. Global play replays them.
 pub const Played = struct {
-    pub const limit = 4;
+    pub const limit = pl.transport.max_lanes;
 
     ids: [limit]u64 = @splat(0),
     count: usize = 0,
@@ -1741,16 +1742,12 @@ pub const App = struct {
                 dvui.refresh(null, @src(), null);
             },
             .toggle_transport => {
-                if (self.paused) {
-                    // Stop rather than resume: the lanes were running when the
-                    // pause took them, so a transport press ends them.
+                // A pause stops rather than resumes: the lanes were running
+                // when the pause took them, so a transport press ends them.
+                if (self.paused or self.autoplay_on or self.transport.anyPlaying()) {
+                    self.rememberRunning();
                     self.paused = false;
                     self.pauseAutoplay();
-                    self.transport.stopAll();
-                } else if (self.autoplay_on) {
-                    self.pauseAutoplay();
-                    self.transport.stopAll();
-                } else if (self.transport.anyPlaying()) {
                     self.transport.stopAll();
                 } else {
                     self.replayPlayed();
@@ -1780,6 +1777,14 @@ pub const App = struct {
             .select_playlist => |id| self.playlist_column.selectPlaylist(self, id),
             .rename_playlist => |id| self.playlist_column.startRename(self, id),
             .toggle_playlist => |id| self.playlist_column.toggleFolder(id),
+            .new_playlist => {
+                self.paused = false;
+                self.pauseAutoplay();
+                self.finishAutoplay();
+                if (!self.emptyCrate()) return;
+                self.refresh() catch {};
+                dvui.refresh(null, @src(), null);
+            },
             .save_playlist => self.playlist_column.save(self),
             .save_named_playlist => self.playlist_column.startNamedSave(self),
             .grow_plant => {
@@ -2446,7 +2451,21 @@ pub const App = struct {
     }
 
     fn clearAll(self: *App) void {
-        if (!self.noteCrate()) return;
+        if (!self.emptyCrate()) return;
+        self.query.clearRetainingCapacity();
+        self.master_text.clearRetainingCapacity();
+        self.master_bpm = 128;
+        self.master_locked = true;
+        self.bpm_pct = 1;
+        self.bpm_text.clearRetainingCapacity();
+        self.refresh() catch {};
+        dvui.refresh(null, @src(), null);
+    }
+
+    /// Stops every sound and empties the crate, forgetting its playlist; undo
+    /// brings both back. False means nothing changed.
+    fn emptyCrate(self: *App) bool {
+        if (!self.noteCrate()) return false;
         self.player.stopAll();
         self.scheduled.clear();
         self.transport.stopAll();
@@ -2457,14 +2476,7 @@ pub const App = struct {
         self.playlist_column.clear(self);
         self.played = .{};
         self.selected.clearRetainingCapacity();
-        self.query.clearRetainingCapacity();
-        self.master_text.clearRetainingCapacity();
-        self.master_bpm = 128;
-        self.master_locked = true;
-        self.bpm_pct = 1;
-        self.bpm_text.clearRetainingCapacity();
-        self.refresh() catch {};
-        dvui.refresh(null, @src(), null);
+        return true;
     }
 
     const beats_per_bar: f32 = 4;
@@ -2847,26 +2859,27 @@ pub const App = struct {
     /// Play: start the remembered tracks together. With nothing playable
     /// remembered, start every lane and remember what started.
     fn replayPlayed(self: *App) void {
+        const max_lookup_lanes = 256;
+        var lanes: [max_lookup_lanes]u64 = undefined;
+        const lane_count = @min(self.grid.items.len, lanes.len);
+        for (self.grid.items[0..lane_count], 0..) |lane, at| lanes[at] = lane.track_id;
         var indices: [Played.limit]usize = undefined;
-        var count: usize = 0;
-
-        if (self.grid.items.len >= Played.limit) {
-            // A full crate already names the four: play them in crate order.
-            for (0..Played.limit) |index| {
-                indices[index] = index;
-                count += 1;
-            }
-        } else {
-            var lanes: [256]u64 = undefined;
-            const lane_count = @min(self.grid.items.len, lanes.len);
-            for (self.grid.items[0..lane_count], 0..) |lane, at| lanes[at] = lane.track_id;
-            count = rememberedLanes(self.played.items(), lanes[0..lane_count], &indices);
-        }
+        const count = rememberedLanes(self.played.items(), lanes[0..lane_count], &indices);
 
         if (count > 0 and self.transport.startGroup(indices[0..count])) return;
 
         self.transport.startAll();
         self.rememberPlaying();
+    }
+
+    /// The lanes a global stop is about to end, playing or held by a pause,
+    /// become the history, so play brings back exactly them.
+    fn rememberRunning(self: *App) void {
+        var running: Played = .{};
+        for (self.grid.items, 0..) |lane, index| {
+            if (self.transport.isPlaying(index) or self.transport.isHeld(index)) running.remember(lane.track_id);
+        }
+        if (running.count > 0) self.played = running;
     }
 
     /// Every lane now running joins the history, in crate order.
@@ -4258,18 +4271,21 @@ test "a mode chip runs itself and stops only itself" {
     try std.testing.expectEqual(Dmt.off, pressed(.plain, .plain));
 }
 
-test "the play history keeps four tracks, newest last" {
+test "the play history keeps one track per lane, newest last" {
     var played: Played = .{};
-    for ([_]u64{ 1, 2, 3, 4 }) |id| played.remember(id);
-    try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4 }, played.items());
+    for (1..Played.limit + 1) |id| played.remember(id);
+    try std.testing.expectEqual(@as(u64, 1), played.items()[0]);
+    try std.testing.expectEqual(Played.limit, played.items().len);
 
-    // A fifth track pushes the oldest out.
-    played.remember(5);
-    try std.testing.expectEqualSlices(u64, &.{ 2, 3, 4, 5 }, played.items());
+    // One more track pushes the oldest out.
+    played.remember(Played.limit + 1);
+    try std.testing.expectEqual(@as(u64, 2), played.items()[0]);
+    try std.testing.expectEqual(@as(u64, Played.limit + 1), played.items()[Played.limit - 1]);
 
     // Replaying a remembered track moves it to the newest slot.
     played.remember(3);
-    try std.testing.expectEqualSlices(u64, &.{ 2, 4, 5, 3 }, played.items());
+    try std.testing.expectEqual(@as(u64, 4), played.items()[1]);
+    try std.testing.expectEqual(@as(u64, 3), played.items()[Played.limit - 1]);
 }
 
 test "a scheduled snippet ends with the row that asked for it" {

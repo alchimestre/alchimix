@@ -89,6 +89,8 @@ pub const Target = union(enum) {
     playlist: []const u8,
     /// A playlist folder: opens or closes its children.
     playlist_toggle: []const u8,
+    /// Empties the crate and forgets its playlist, so the next save creates one.
+    new_playlist,
     /// Writes the current crate as a new playlist.
     save_playlist,
     /// Orders the suggestions by BPM.
@@ -321,6 +323,7 @@ pub const Drag = struct {
         /// A shift press on a playlist row: rename it in place.
         rename_playlist: []const u8,
         toggle_playlist: []const u8,
+        new_playlist,
         save_playlist,
         /// A shift press on the save chip: ask for a name first.
         save_named_playlist,
@@ -367,6 +370,7 @@ pub const Drag = struct {
             .pause => .toggle_pause,
             .playlist => |id| if (shift) .{ .rename_playlist = id } else .{ .select_playlist = id },
             .playlist_toggle => |id| .{ .toggle_playlist = id },
+            .new_playlist => .new_playlist,
             .save_playlist => if (shift) .save_named_playlist else .save_playlist,
             .master_lock => .toggle_master_lock,
             .master_up => .step_master_up,
@@ -429,7 +433,7 @@ pub const Drag = struct {
     pub fn motion(self: *Drag, p: Point, threshold: f32, canvas: Rect, rows: []const Rect) bool {
         const pressed = self.pressed orelse return false;
         switch (pressed) {
-            .lane, .nav, .eq_node, .eq_plot, .eq_preset, .trim, .clear, .playlist, .playlist_toggle, .save_playlist, .sort_bpm, .lsd, .mushroom, .dmt, .heartbeat, .pause => return false,
+            .lane, .nav, .eq_node, .eq_plot, .eq_preset, .trim, .clear, .playlist, .playlist_toggle, .new_playlist, .save_playlist, .sort_bpm, .lsd, .mushroom, .dmt, .heartbeat, .pause => return false,
             else => {},
         }
         if (self.carrying == null) {
@@ -450,7 +454,7 @@ pub const Drag = struct {
         return switch (target) {
             .block => |from| .{ .move_block = .{ .from = from, .gap = to } },
             .row => |track| .{ .drop_track = .{ .gap = to, .track = track } },
-            .toggle, .notation, .lane, .nav, .eq_node, .eq_plot, .eq_preset, .trim, .transport, .autoplay, .clear, .playlist, .playlist_toggle, .save_playlist, .sort_bpm, .lsd, .mushroom, .dmt, .heartbeat, .pause, .master_lock, .master_up, .master_down, .pitch_lock, .lane_play, .lane_mute, .lane_cue, .width, .grow_plant => .none,
+            .toggle, .notation, .lane, .nav, .eq_node, .eq_plot, .eq_preset, .trim, .transport, .autoplay, .clear, .playlist, .playlist_toggle, .new_playlist, .save_playlist, .sort_bpm, .lsd, .mushroom, .dmt, .heartbeat, .pause, .master_lock, .master_up, .master_down, .pitch_lock, .lane_play, .lane_mute, .lane_cue, .width, .grow_plant => .none,
         };
     }
 
