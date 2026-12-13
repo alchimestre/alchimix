@@ -127,8 +127,7 @@ The right column lists rekordbox playlists and folders.
 The mode chips overlay the canvas with tempo-driven visuals. Every mode maps the pointer through the same transform as the picture, so clicks land on the control under the cursor, and the chips themselves never move.
 
 <p align="center">
-  <img src="./assets/readme/mode-fold.png" width="49%" alt="DMT mode: the window folded into a rotating tunnel of nested copies, with its sliders in the corner">
-  <img src="./assets/readme/mode-garden.png" width="49%" alt="Garden mode: ASCII mushrooms, rain and insects drifting over a playing crate">
+  <img src="./assets/readme/mode-lsd.png" width="100%" alt="LSD mode: the playing crate bent through a drifting displacement field with split colour channels">
 </p>
 
 | Chip | Mode | Look |
