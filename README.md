@@ -10,6 +10,10 @@
 
 alchimix is a desktop playlist builder for a rekordbox collection: pick a seed track, see what can follow it by Camelot key and tempo, and stack blocks into a set. Preview tracks in sync on a shared bar clock, then write the crate back into a rekordbox playlist.
 
+<p align="center">
+  <img src="./assets/readme/crate.png" width="100%" alt="A crate of four techno tracks playing in sync: suggestions on the left ranked against the seed, blocks with key, tempo and step arrows in the middle, waveforms, spectrum and EQ nodes per lane on the right">
+</p>
+
 ## Quick start
 
 1. Install the system libraries:
@@ -37,6 +41,18 @@ SDL3, dvui, FreeType and the rest come in as Zig packages. Without a rekordbox k
 | `alchimix` | the block canvas |
 | `alchimix library` | track count and how many carry a key |
 | `alchimix suggest <text>` | what could follow the first match, ranked |
+
+## How it works
+
+```mermaid
+flowchart LR
+  db[(rekordbox<br/>master.db)] -->|SQLCipher read| seed[seed track]
+  seed --> rank[suggestions<br/>Camelot + tempo]
+  rank -->|drag| crate[crate blocks]
+  crate --> clock[shared bar clock<br/>up to 8 lanes]
+  clock --> out[master out<br/>cue out]
+  crate -->|save| db
+```
 
 ## Reading the arrows
 
@@ -110,11 +126,16 @@ The right column lists rekordbox playlists and folders.
 
 The mode chips overlay the canvas with tempo-driven visuals. Every mode maps the pointer through the same transform as the picture, so clicks land on the control under the cursor, and the chips themselves never move.
 
-| Mode | Look |
-|---|---|
-| drift | the window flows through a moving displacement field with split colour channels and a lens flare |
-| fold | the window repeats as a rotating tunnel of nested copies; sliders set size, wander, ring count, colour and mirror sectors, and the kick swells it |
-| garden | an ASCII undergrowth in Caskaydia Mono: plants, rain, insects, a snail, and a shamrock that grows into a tree while music plays |
+<p align="center">
+  <img src="./assets/readme/mode-fold.png" width="49%" alt="DMT mode: the window folded into a rotating tunnel of nested copies, with its sliders in the corner">
+  <img src="./assets/readme/mode-garden.png" width="49%" alt="Garden mode: ASCII mushrooms, rain and insects drifting over a playing crate">
+</p>
+
+| Chip | Mode | Look |
+|---|---|---|
+| `LSD` | drift | the window flows through a moving displacement field with split colour channels and a lens flare |
+| `DMT` | fold | the window repeats as a rotating tunnel of nested copies; sliders set size, wander, ring count, colour and mirror sectors, and the kick swells it |
+| `.-.` | garden | an ASCII undergrowth in Caskaydia Mono: plants, rain, insects, a snail, and a shamrock that grows into a tree while music plays |
 
 The effect clock runs at master tempo / 128, so faster tracks move faster. A speed slider scales drift and fold. The `garden` column toggles eight behaviours.
 
